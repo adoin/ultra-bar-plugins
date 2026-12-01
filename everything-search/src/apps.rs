@@ -2,7 +2,7 @@
 use std::ffi::c_void;
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::{
@@ -19,6 +19,7 @@ pub struct App {
     pub name: String,
     pub publisher: String,
     pub launch: Option<String>,
+    pub executable: Option<String>,
     pub uninstall: Option<Uninstall>,
 }
 pub use ultra_bar_plugin_sdk::UninstallTarget as Uninstall;
@@ -181,9 +182,14 @@ fn shortcuts() -> Vec<(String, PathBuf)> {
     }
     found
 }
-fn launch(name: &str, icon: &str, location: &str, links: &[(String, PathBuf)]) -> Option<String> {
+fn launch(
+    name: &str,
+    icon: &str,
+    location: &str,
+    links: &[(String, PathBuf)],
+) -> Option<(String, String)> {
     let target = normalized(name);
-    let best = links
+    let mut matches: Vec<_> = links
         .iter()
         .filter_map(|(n, p)| {
             let score = if *n == target {
@@ -197,9 +203,15 @@ fn launch(name: &str, icon: &str, location: &str, links: &[(String, PathBuf)]) -
             };
             Some((score, p))
         })
-        .min_by_key(|(score, _)| *score);
-    if let Some((_, p)) = best {
-        return Some(p.to_string_lossy().into_owned());
+        .collect();
+    matches.sort_by_key(|(score, _)| *score);
+    for (_, link) in matches {
+        if let Some(target) = link_target(link).filter(|path| valid_executable(path)) {
+            return Some((
+                link.to_string_lossy().into_owned(),
+                target.to_string_lossy().into_owned(),
+            ));
+        }
     }
     let trimmed = icon.trim();
     let raw = if let Some(v) = trimmed.strip_prefix('"') {
@@ -211,19 +223,10 @@ fn launch(name: &str, icon: &str, location: &str, links: &[(String, PathBuf)]) -
             .map(|(p, _)| p)
             .unwrap_or(trimmed)
     };
-    let valid = |p: &std::path::Path| {
-        p.is_file()
-            && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-            && !p
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase()
-                .contains("unins")
-    };
     let path = PathBuf::from(raw);
-    if path.is_absolute() && valid(&path) {
-        return Some(path.to_string_lossy().into_owned());
+    if valid_executable(&path) {
+        let path = path.to_string_lossy().into_owned();
+        return Some((path.clone(), path));
     }
     let root = PathBuf::from(location);
     if root.is_absolute() {
@@ -233,17 +236,77 @@ fn launch(name: &str, icon: &str, location: &str, links: &[(String, PathBuf)]) -
             .filter_map(Result::ok)
             .take(128)
             .map(|e| e.path())
-            .filter(|p| valid(p))
+            .filter(|p| valid_executable(p))
             .collect();
         if let Some(p) = candidates
             .iter()
             .find(|p| normalized(&p.file_stem().unwrap_or_default().to_string_lossy()) == target)
             .or_else(|| (candidates.len() == 1).then(|| &candidates[0]))
         {
-            return Some(p.to_string_lossy().into_owned());
+            let path = p.to_string_lossy().into_owned();
+            return Some((path.clone(), path));
         }
     }
     None
+}
+fn valid_executable(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && !path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+            .contains("unins")
+        && path.is_file()
+}
+
+fn link_target(path: &Path) -> Option<PathBuf> {
+    unsafe {
+        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        if hr < 0 && hr != 0x80010106u32 as i32 {
+            return None;
+        }
+        let _apartment = Apartment(hr >= 0);
+        let clsid = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+        let iid = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+        let mut pointer = null_mut();
+        if CoCreateInstance(&clsid, null_mut(), CLSCTX_INPROC_SERVER, &iid, &mut pointer) < 0
+            || pointer.is_null()
+        {
+            return None;
+        }
+        let link = Object(pointer);
+        let query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+            std::mem::transmute(link.method(0));
+        let mut file = null_mut();
+        let persist = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+        if query(link.0, &persist, &mut file) < 0 || file.is_null() {
+            return None;
+        }
+        let file = Object(file);
+        let load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32 =
+            std::mem::transmute(file.method(5));
+        if load(file.0, wide(&path.to_string_lossy()).as_ptr(), STGM_READ) < 0 {
+            return None;
+        }
+        let get_path: unsafe extern "system" fn(
+            *mut c_void,
+            *mut u16,
+            i32,
+            *mut c_void,
+            u32,
+        ) -> i32 = std::mem::transmute(link.method(3));
+        let mut text = vec![0u16; 32768];
+        // Read the stored target without showing dialogs or searching for moved files.
+        if get_path(link.0, text.as_mut_ptr(), text.len() as i32, null_mut(), 0) != 0 {
+            return None;
+        }
+        let end = text.iter().position(|ch| *ch == 0)?;
+        Some(PathBuf::from(String::from_utf16_lossy(&text[..end])))
+    }
 }
 struct Object(*mut c_void);
 impl Object {
@@ -391,6 +454,7 @@ fn packaged_apps() -> anyhow::Result<Vec<App>> {
                 name,
                 publisher: "商店应用".into(),
                 launch: Some(format!("shell:AppsFolder\\{id}")),
+                executable: None,
                 uninstall: Some(Uninstall::Packaged {
                     target: format!("shell:AppsFolder\\{id}"),
                 }),
@@ -472,12 +536,13 @@ pub fn load() -> Vec<App> {
                         continue;
                     }
                     let publisher = string(sub.0, "Publisher");
-                    let launch = launch(
+                    let (launch, executable) = launch(
                         &name,
                         &string(sub.0, "DisplayIcon"),
                         &string(sub.0, "InstallLocation"),
                         &links,
-                    );
+                    )
+                    .unzip();
                     apps.push(App {
                         id: format!(
                             "registry:{}:{view}:{registry_name}",
@@ -506,6 +571,7 @@ pub fn load() -> Vec<App> {
                         name,
                         publisher,
                         launch,
+                        executable,
                     });
                 }
             }
@@ -561,7 +627,8 @@ pub fn search(apps: &[App], query: &str) -> Vec<ultra_bar_plugin_ui::Row> {
                     ""
                 }
             ),
-            path: a.launch.clone(),
+            path: a.executable.clone(),
+            launch_path: a.launch.clone(),
             uninstall: a.uninstall.as_ref().map(|_| a.id.clone()),
         })
         .collect()
@@ -595,6 +662,7 @@ mod tests {
             name: "Example".into(),
             publisher: String::new(),
             launch: None,
+            executable: None,
             uninstall: desktop_uninstall(r"C:\Example\uninstall.exe"),
         };
         let rows = search(&[app], "Example");
@@ -609,6 +677,7 @@ mod tests {
             name: "ChatGPT".into(),
             publisher: "商店应用".into(),
             launch: Some(format!("shell:AppsFolder\\{id}!App")),
+            executable: None,
         };
         let mut apps = vec![App {
             id: "old".into(),
@@ -616,6 +685,7 @@ mod tests {
             name: "ChatGPT".into(),
             publisher: String::new(),
             launch: None,
+            executable: None,
         }];
         merge_packaged(
             &mut apps,
@@ -627,10 +697,14 @@ mod tests {
         );
         let rows = search(&apps, "chat");
         assert_eq!(rows.len(), 2);
-        assert!(
-            rows.iter()
-                .all(|row| row.path.as_ref().unwrap().starts_with("shell:AppsFolder\\"))
-        );
+        assert!(rows.iter().all(|row| {
+            row.path.is_none()
+                && row
+                    .launch_path
+                    .as_ref()
+                    .unwrap()
+                    .starts_with("shell:AppsFolder\\")
+        }));
     }
     #[test]
     fn prefix_apps_rank_first_and_uninstall_is_never_launched() {
@@ -641,6 +715,7 @@ mod tests {
                 name: "My Editor".into(),
                 publisher: String::new(),
                 launch: None,
+                executable: None,
             },
             App {
                 id: "2".into(),
@@ -648,6 +723,7 @@ mod tests {
                 name: "Editor".into(),
                 publisher: String::new(),
                 launch: None,
+                executable: None,
             },
         ];
         let rows = search(&apps, "editor");

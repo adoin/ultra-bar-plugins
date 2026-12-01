@@ -239,7 +239,7 @@ fn finish(
                             .to_string_lossy()
                             .into_owned(),
                         path: Some(path.to_string_lossy().into_owned()),
-                        uninstall: None,
+                        ..Default::default()
                     }
                 }))
                 .collect(),
